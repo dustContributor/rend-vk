@@ -52,7 +52,7 @@ void main() {
 	vec4 txMetallic = texture(SAMPLER_FOR(matMetallic, 2D, mat.img2, mat.smp2), texCoord); 
 	vec3 pertNormal = perturbNormal(passNormal.xyz, txNormal.xyz, passViewPos, texCoord);
 	// write gbuffer
-	outAlbedo = vec4(pow(txDiffuse.xyz, vec3(2.2)), 0.0);
+	outAlbedo = vec4(txDiffuse.xyz, 0.0);
 	outNormal = encodeNormal(pertNormal);
 	// r = metalness, g = roughness
 	outMisc = txMetallic.xy;
