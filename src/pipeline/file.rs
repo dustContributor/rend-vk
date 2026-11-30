@@ -250,7 +250,13 @@ pub struct BlitPass {
 }
 
 impl BlitPass {
-    pub fn to_vk(&self, src_extent: Extent2D, dst_extent: Extent2D) -> vk::ImageBlit {
+    pub fn to_vk(
+        &self,
+        src_extent: Extent2D,
+        dst_extent: Extent2D,
+        src_level: u8,
+        dst_level: u8,
+    ) -> vk::ImageBlit {
         let aspect_flags = self
             .attributes
             .iter()
@@ -261,15 +267,17 @@ impl BlitPass {
             })
             .reduce(|acc, e| acc | e)
             .expect("missing attributes to blit!");
-        let layer = vk::ImageSubresourceLayers {
-            mip_level: 0,
+        let subresource = |mip_level: u8| vk::ImageSubresourceLayers {
+            mip_level: mip_level as u32,
             base_array_layer: 0,
             layer_count: 1,
             aspect_mask: aspect_flags,
         };
         vk::ImageBlit {
-            dst_subresource: layer,
-            src_subresource: layer,
+            dst_subresource: subresource(dst_level),
+            src_subresource: subresource(src_level),
+            // The rects are fractions of the extents handed in, so the caller passes the extent
+            // of the *named mip*, not the base extent.
             src_offsets: self.input_rect.to_vk(src_extent),
             dst_offsets: self.output_rect.to_vk(dst_extent),
         }

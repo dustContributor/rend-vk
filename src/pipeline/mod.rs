@@ -36,6 +36,9 @@ pub struct Pipeline {
     pub image_descriptors: DescriptorGroup,
     pub sampler_descriptors: DescriptorGroup,
     pub samplers_by_key: HashMap<SamplerKey, Sampler>,
+    /// Layout every attachment/mip is in when the pipeline starts, from
+    /// `BarrierGen::first_layouts` (keyed by attachment name and mip level).
+    pub initial_layouts: HashMap<(String, u8), vk::ImageLayout>,
 }
 
 #[derive(Clone)]
@@ -68,6 +71,9 @@ impl Pipeline {
         self.stages.len() as u32
     }
 
+    /// One-time transitions from `UNDEFINED` into the layout each attachment/mip is first used in.
+    /// The swapchain ("default") attachment is skipped because its layout transitions are
+    /// determined at runtime.
     pub fn gen_initial_barriers(&'_ self) -> Vec<vk::ImageMemoryBarrier2<'_>> {
         let mut first_layouts: Vec<_> = Vec::new();
         // collect all barriers in the pipeline since we're going to check them all
@@ -78,23 +84,29 @@ impl Pipeline {
             .collect();
         // for every mip level of every attachment, find the first layout the render pipeline needs it to be in
         for att in &self.attachments {
+            if att.is_default() {
+                continue;
+            }
             for lvl in 0..att.levels() as u32 {
-                for barrier in &barriers {
-                    if barrier.image != att.image {
-                        // barrier doesn't corresponds to this image
-                        continue;
-                    }
-                    let sub_range = barrier.subresource_range;
-                    if lvl < sub_range.base_mip_level
-                        || lvl >= (sub_range.base_mip_level + sub_range.level_count)
-                    {
-                        // barrier doesn't corresponds to level
-                        continue;
-                    }
+                let first_barrier = barriers.iter().find(|barrier| {
+                    barrier.image == att.image
+                        && lvl >= barrier.subresource_range.base_mip_level
+                        && lvl
+                            < barrier.subresource_range.base_mip_level
+                                + barrier.subresource_range.level_count
+                });
+                let (initial_layout, aspect_mask) = match first_barrier {
                     // found the first layout for this specific level
-                    first_layouts.push((att.image, barrier.old_layout, lvl, sub_range.aspect_mask));
-                    break;
-                }
+                    Some(barrier) => (barrier.old_layout, barrier.subresource_range.aspect_mask),
+                    // No barrier mentions this level at all (an attachment nothing else
+                    // references): seed it from the role of its first use.
+                    None => match self.initial_layouts.get(&(att.name.clone(), lvl as u8)) {
+                        Some(layout) => (*layout, att.format.aspect()),
+                        // Never referenced by any pass: nothing sane to transition to.
+                        None => continue,
+                    },
+                };
+                first_layouts.push((att.image, initial_layout, lvl, aspect_mask));
             }
         }
         // generate all of the initial barriers transitioning into the first expected layout
