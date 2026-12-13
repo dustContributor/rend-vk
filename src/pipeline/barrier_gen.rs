@@ -24,25 +24,6 @@ use super::{
     },
 };
 
-#[derive(Clone, PartialEq, Eq)]
-struct Image {
-    name: String,
-    level: u8,
-}
-
-impl Image {
-    pub fn of_attachment(f: &impl super::file::AttachmentFile) -> Self {
-        Self {
-            level: f.level().get(),
-            name: f.name().to_string(),
-        }
-    }
-
-    pub fn is_default(&self) -> bool {
-        self.name == Attachment::DEFAULT_NAME
-    }
-}
-
 /// What a pass does with an attachment
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -69,32 +50,62 @@ impl Role {
 }
 
 #[derive(Clone)]
+struct ImageUse {
+    name: String,
+    level: u8,
+    role: Role,
+}
+
+impl ImageUse {
+    fn new(name: impl Into<String>, level: u8, role: Role) -> Self {
+        Self {
+            name: name.into(),
+            level,
+            role,
+        }
+    }
+
+    fn of_attachment(f: &impl AttachmentFile, role: Role) -> Self {
+        Self::new(f.name(), f.level().get(), role)
+    }
+
+    fn is_default(&self) -> bool {
+        self.name == Attachment::DEFAULT_NAME
+    }
+
+    fn same_subresource(&self, other: &Self) -> bool {
+        self.matches_subresource(&other.name, other.level)
+    }
+
+    fn matches_subresource(&self, name: &str, level: u8) -> bool {
+        self.name == name && self.level == level
+    }
+}
+
+#[derive(Clone)]
 struct Pass {
     name: String,
-    /// Reads: sampled inputs, plus a depth/stencil attachment the pass only tests
-    inputs: Vec<Image>,
-    /// Writes: render/blit outputs, plus a depth/stencil attachment the pass writes,
-    /// like a clear load-op or stencil ops
-    outputs: Vec<Image>,
+    uses: Vec<ImageUse>,
     is_blitting: bool,
 }
 
 impl Pass {
     /// Role `(name, level)` plays in this pass, and the layout that role leaves behind.
     fn role_of(&self, name: &str, level: u8) -> Option<(Role, vk::ImageLayout)> {
-        if self
-            .inputs
+        self.uses
             .iter()
-            .any(|e| e.name == name && e.level == level)
-        {
-            return Some((Role::Read, Role::Read.layout(self.is_blitting)));
-        }
-        if self
-            .outputs
-            .iter()
-            .any(|e| e.name == name && e.level == level)
-        {
-            return Some((Role::Write, Role::Write.layout(self.is_blitting)));
+            .find(|u| u.matches_subresource(name, level))
+            .map(|u| (u.role, u.role.layout(self.is_blitting)))
+    }
+
+    /// A subresource cannot be read and written by the same pass; no barrier can fix that.
+    fn conflicting_read_write(&self) -> Option<&str> {
+        for (i, lhs) in self.uses.iter().enumerate() {
+            for rhs in &self.uses[i + 1..] {
+                if lhs.same_subresource(rhs) && lhs.role != rhs.role {
+                    return Some(&lhs.name);
+                }
+            }
         }
         None
     }
@@ -148,27 +159,26 @@ impl BarrierGen {
             .iter()
             .map(|t| (t.name.clone(), t.level))
             .collect::<HashMap<_, _>>();
-        let tmp = passes
+        let tmp: Vec<Pass> = passes
             .iter()
             .map(|p| match p {
                 PipelineStep::Render(p) => {
-                    let mut outputs: Vec<_> = p
-                        .outputs
-                        .iter()
-                        .map(|e| e.get())
-                        .map(|i| Image::of_attachment(&i))
-                        .collect();
-                    let mut inputs = Vec::with_capacity(p.inputs.len());
+                    let mut uses = Vec::new();
                     for input in p.inputs.iter().map(|i| i.get()) {
+                        if input.name == Attachment::DEFAULT_NAME {
+                            panic!(
+                                "pass '{}' samples attachment '{}', this is unsupported!",
+                                p.name, input.name
+                            );
+                        }
                         for lvl in
                             Self::level_range_for(&input.name, input.level.get(), &levels_by_owner)
                         {
-                            inputs.push(Image {
-                                level: lvl,
-                                name: input.name().to_string(),
-                            });
+                            uses.push(ImageUse::new(input.name(), lvl, Role::Read));
                         }
                     }
+                    let mut depth_read = None;
+                    let mut depth_write = None;
                     if let Some(d) = &p.depth_stencil {
                         if p.outputs.iter().any(|o| o.get().name == *d) {
                             panic!(
@@ -182,54 +192,69 @@ impl BarrierGen {
                         let writing = Pipeline::handle_option(state.writing);
                         let clearing = Pipeline::handle_option(state.clearing);
                         let stencil = Pipeline::handle_option(state.stencil);
-                        let image = Image {
-                            name: d.clone(),
-                            level: 0,
-                        };
                         if Self::is_mutating_depth_stencil(&writing, &clearing, &stencil) {
-                            outputs.push(image);
-                        } else if !inputs
-                            .iter()
-                            .any(|e| e.name == image.name && e.level == image.level)
-                        {
-                            inputs.push(image);
+                            depth_write = Some(ImageUse::new(d.clone(), 0, Role::Write));
+                        } else if !uses.iter().any(|u| u.matches_subresource(d, 0)) {
+                            depth_read = Some(ImageUse::new(d.clone(), 0, Role::Read));
                         }
                     }
-                    let aliased = outputs.iter().find(|o| {
-                        inputs
-                            .iter()
-                            .any(|i| i.name == o.name && i.level == o.level)
-                    });
-                    if let Some(alias) = aliased {
-                        panic!(
-                            "pass '{}' both targets and samples attachment '{}' (mip {}), this is unsupported!",
-                            p.name, alias.name, alias.level
-                        );
+                    // Preserve the emission order:
+                    // Image reads
+                    // Depth test (read)
+                    // Target writes
+                    // Depth write
+                    if let Some(u) = depth_read {
+                        uses.push(u);
                     }
-                    Pass {
+                    for output in p.outputs.iter().map(|e| e.get()) {
+                        // Swapchain image gets handled separately, skip it
+                        if output.name == Attachment::DEFAULT_NAME {
+                            continue;
+                        }
+                        uses.push(ImageUse::of_attachment(&output, Role::Write));
+                    }
+                    if let Some(u) = depth_write {
+                        uses.push(u);
+                    }
+                    let pass = Pass {
                         name: p.name.clone(),
                         is_blitting: false,
-                        inputs,
-                        outputs,
+                        uses,
+                    };
+                    if let Some(alias) = pass.conflicting_read_write() {
+                        panic!(
+                            "pass '{}' both targets and samples attachment '{}', this is unsupported!",
+                            p.name, alias
+                        );
                     }
+                    pass
                 }
                 // Blit pass has only one input/output, re-represent as single item vecs
                 PipelineStep::Blit(p) => {
-                    let input = Image::of_attachment(&p.input.get());
-                    let output = Image::of_attachment(&p.output.get());
-                    // Same aliasing rule as for render passes: a blit cannot read and write one
-                    // subresource, no barrier makes that valid.
-                    if input == output {
+                    let input = ImageUse::of_attachment(&p.input.get(), Role::Read);
+                    if input.is_default() {
                         panic!(
-                            "pass '{}' both targets and samples attachment '{}' (mip {}), this is unsupported!",
-                            p.name, output.name, output.level
+                            "pass '{}' samples attachment '{}', this is unsupported!",
+                            p.name,
+                            input.name
                         );
+                    }
+                    let output = ImageUse::of_attachment(&p.output.get(), Role::Write);
+                    if input.same_subresource(&output) {
+                        panic!(
+                            "pass '{}' both targets and samples attachment '{}', this is unsupported!",
+                            p.name, output.name
+                        );
+                    }
+                    let mut uses = vec![input];
+                    if !output.is_default() {
+                        // A final blit would write on the swapchain image, handled in blit stage
+                        uses.push(output);
                     }
                     Pass {
                         name: p.name.clone(),
                         is_blitting: true,
-                        inputs: [input].into(),
-                        outputs: [output].into(),
+                        uses,
                     }
                 }
                 _ => panic!("unsupported pipeline step!"),
@@ -310,18 +335,11 @@ impl BarrierGen {
     pub fn first_layouts(&self) -> HashMap<(String, u8), vk::ImageLayout> {
         let mut layouts: HashMap<(String, u8), vk::ImageLayout> = HashMap::new();
         for pass in &self.passes {
-            for image in &pass.inputs {
-                if !image.is_default() {
+            for u in &pass.uses {
+                if !u.is_default() {
                     layouts
-                        .entry((image.name.clone(), image.level))
-                        .or_insert(Role::Read.layout(pass.is_blitting));
-                }
-            }
-            for image in &pass.outputs {
-                if !image.is_default() {
-                    layouts
-                        .entry((image.name.clone(), image.level))
-                        .or_insert(Role::Write.layout(pass.is_blitting));
+                        .entry((u.name.clone(), u.level))
+                        .or_insert(u.role.layout(pass.is_blitting));
                 }
             }
         }
