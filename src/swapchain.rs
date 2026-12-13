@@ -211,7 +211,7 @@ pub fn surface_extent(
 ) -> vk::Extent2D {
     let surface_caps = surface_capabilities(ctx, surface);
     match surface_caps.current_extent.width {
-        std::u32::MAX => vk::Extent2D { width, height },
+        u32::MAX => vk::Extent2D { width, height },
         _ => surface_caps.current_extent,
     }
 }
