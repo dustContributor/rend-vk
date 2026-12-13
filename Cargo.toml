@@ -1,3 +1,8 @@
+[workspace]
+members = ["demo"]
+resolver = "2"
+default-members = [".", "demo"]
+
 [package]
 name = "rend-vk"
 version = "0.1.0"
@@ -21,7 +26,3 @@ rand = { version = "0.9.2" }
 bitvec = "1.0.1"
 indexmap = { version = "2.12.1", features = ["std", "serde"] }
 ash = { version = "0.38.0", features = ["linked", "debug"] }
-ash-window = "0.13.0"
-raw-window-handle = "0.6.2"
-winit = "0.29.0"
-x11-dl = "2.21.0"

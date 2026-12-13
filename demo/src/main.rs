@@ -1,3 +1,5 @@
+mod window;
+
 use std::{collections::HashMap, mem::size_of_val};
 
 use ash::vk;
@@ -11,10 +13,10 @@ use rend_vk::{
         DirLight, Frustum, Material, MultiResource, ResourceKind, StaticShadow, Transform, ViewRay,
     },
     texture::{MipMap, TextureKind},
-    window::WindowContext,
     *,
 };
 use shader_resource::{Timing, View};
+use window::WindowContext;
 
 fn create_rgba8_image(name: &str, rgba_pixels: [u32; 4], renderer: &mut renderer::Renderer) -> u32 {
     let quad_texture_mips = [MipMap {

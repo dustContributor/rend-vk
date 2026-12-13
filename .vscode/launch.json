@@ -7,7 +7,34 @@
     {
       "type": "lldb",
       "request": "launch",
-      "name": "Debug unit tests in library 'rend-vk'",
+      "name": "demo",
+      "console": "integratedTerminal",
+      "env": {
+        "RUST_BACKTRACE": "1",
+        "RUST_LOG": "DEBUG",
+        "MESA_VK_ABORT_ON_DEVICE_LOSS": "1",
+        "VK_LAYER_PRINTF_BUFFER_SIZE": "8192",
+        "VK_LOADER_DEBUG": "all"
+      },
+      "stopOnEntry": false,
+      "cargo": {
+        "args": [
+          "build",
+          "--bin=rend-vk",
+          "--package=rend-vk-demo"
+        ],
+        "filter": {
+          "name": "rend-vk",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "tests",
       "cargo": {
         "args": [
           "test",
@@ -16,49 +43,8 @@
           "--package=rend-vk"
         ],
         "filter": {
-          "name": "rend-vk",
-          "kind": "lib"
-        }
-      },
-      "args": [],
-      "cwd": "${workspaceFolder}"
-    },
-    {
-      "type": "lldb",
-      "request": "launch",
-      "name": "Debug executable 'rend-vk'",
-      "env": {
-        "RUST_BACKTRACE": "1"
-      },
-      "stopOnEntry": false,
-      "cargo": {
-        "args": [
-          "build",
-          "--bin=rend-vk",
-          "--package=rend-vk"
-        ],
-        "filter": {
-          "name": "rend-vk",
-          "kind": "bin"
-        }
-      },
-      "args": [],
-      "cwd": "${workspaceFolder}"
-    },
-    {
-      "type": "lldb",
-      "request": "launch",
-      "name": "Debug unit tests in executable 'rend-vk'",
-      "cargo": {
-        "args": [
-          "test",
-          "--no-run",
-          "--bin=rend-vk",
-          "--package=rend-vk"
-        ],
-        "filter": {
-          "name": "rend-vk",
-          "kind": "bin"
+          "name": "rend_vk",
+          "kind": "rlib"
         }
       },
       "args": [],
