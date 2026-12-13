@@ -260,6 +260,10 @@ impl Pipeline {
             let scissor = Self::handle_option(render_pass_state.scissor.clone());
             let triangle = Self::handle_option(render_pass_state.triangle.clone());
             let clearing = Self::handle_option(render_pass_state.clearing.clone());
+            // Whether the pass mutates depth stencil according to what
+            // barrier/layout generation needs
+            let mutates_depth_stencil =
+                BarrierGen::is_mutating_depth_stencil(&writing, &clearing, &stencil);
             let stencil_op_state = stencil.to_vk();
             let depth_stencil_state = depth.to_vk(stencil_op_state, &writing);
             let rasterization_state = triangle.to_vk(depth);
@@ -398,53 +402,68 @@ impl Pipeline {
                 .map(make_attachment_descriptor)
                 .collect();
 
-            let make_rendering_attachment_info = |e: &Attachment| vk::RenderingAttachmentInfo {
-                image_view: e.usage_view(),
-                image_layout: vk::ImageLayout::ATTACHMENT_OPTIMAL,
-                load_op: if e.format.has_depth_or_stencil() {
-                    clear_depth_stencil_value
-                        .map_or(vk::AttachmentLoadOp::LOAD, |_| vk::AttachmentLoadOp::CLEAR)
-                } else {
-                    clear_color_value
-                        .map_or(vk::AttachmentLoadOp::LOAD, |_| vk::AttachmentLoadOp::CLEAR)
-                },
-                clear_value: if e.format.has_depth_or_stencil() {
-                    clear_depth_stencil_value.unwrap_or_default()
-                } else {
-                    clear_color_value.unwrap_or_default()
-                },
-                /*
-                 * When using a COLOR attachment, we're storing unconditionally.
-                 * Same case when using a DEPTH_STENCIL attachment and depth-stencil writing is enabled.
-                 */
-                store_op: if writing.depth_or_stencil() || !e.format.has_depth_or_stencil() {
-                    vk::AttachmentStoreOp::STORE
-                } else {
-                    // Don't store if using a DEPTH_STENCIL attachment with writes disabled
-                    vk::AttachmentStoreOp::NONE
-                },
-                ..Default::default()
-            };
-
+            let make_rendering_attachment_info =
+                |e: &Attachment, layout: vk::ImageLayout| vk::RenderingAttachmentInfo {
+                    image_view: e.usage_view(),
+                    image_layout: layout,
+                    load_op: if e.format.has_depth_or_stencil() {
+                        clear_depth_stencil_value
+                            .map_or(vk::AttachmentLoadOp::LOAD, |_| vk::AttachmentLoadOp::CLEAR)
+                    } else {
+                        clear_color_value
+                            .map_or(vk::AttachmentLoadOp::LOAD, |_| vk::AttachmentLoadOp::CLEAR)
+                    },
+                    clear_value: if e.format.has_depth_or_stencil() {
+                        clear_depth_stencil_value.unwrap_or_default()
+                    } else {
+                        clear_color_value.unwrap_or_default()
+                    },
+                    /*
+                     * When using a COLOR attachment, we're storing unconditionally.
+                     * Same case when using a DEPTH_STENCIL attachment and depth-stencil writing is enabled.
+                     */
+                    store_op: if writing.depth_or_stencil() || !e.format.has_depth_or_stencil() {
+                        vk::AttachmentStoreOp::STORE
+                    } else {
+                        // Don't store if using a DEPTH_STENCIL attachment with writes disabled
+                        vk::AttachmentStoreOp::NONE
+                    },
+                    ..Default::default()
+                };
             let attachment_rendering: Vec<_> = attachment_outputs
                 .iter()
-                .map(make_rendering_attachment_info)
+                .map(|e| make_rendering_attachment_info(e, vk::ImageLayout::ATTACHMENT_OPTIMAL))
                 .collect();
-            let depth_stencil_rendering =
-                depth_stencil_attachment.map(make_rendering_attachment_info);
+            let depth_stencil_rendering = depth_stencil_attachment.map(|a| {
+                make_rendering_attachment_info(
+                    a,
+                    if mutates_depth_stencil {
+                        vk::ImageLayout::ATTACHMENT_OPTIMAL
+                    } else {
+                        vk::ImageLayout::READ_ONLY_OPTIMAL
+                    },
+                )
+            });
             /*
-             * Add the depth-stencil attachment to the output list if present,
-             * this way proper barriers for writing/testing will be generated if
-             * the attachment is read from in a previous pass as an input.
+             * Feed the depth-stencil attachment if it exists to either inputs or outputs list,
+             * depending on what the pass uses it for.
              */
-            let mut outputs_for_barriers = attachment_outputs.clone();
-            if writing.depth || writing.stencil {
-                if let Some(att) = depth_stencil_attachment {
-                    outputs_for_barriers.push(att.clone())
-                };
+            let mut barrier_inputs = inputs.clone();
+            let mut barrier_outputs = attachment_outputs.clone();
+            if let Some(depth) = depth_stencil_attachment {
+                if mutates_depth_stencil {
+                    barrier_outputs.push(depth.clone());
+                } else if !barrier_inputs.iter().any(|i| {
+                    // Look for sampling of level 0/ALL which are used for depth testing
+                    i.name == depth.name
+                        && (i.level_usage == 0
+                            || texture::MipMap::is_all_levels_value(i.level_usage))
+                }) {
+                    barrier_inputs.push(depth.clone());
+                }
             }
             let image_barriers =
-                barrier_gen.gen_image_barriers_for(pass_index, &inputs, &outputs_for_barriers);
+                barrier_gen.gen_image_barriers_for(pass_index, &barrier_inputs, &barrier_outputs);
 
             let mut set_layouts = vec![sampler_descriptors.layout, image_descriptors.layout];
             if let Some(d) = &attachment_descriptors {
@@ -583,6 +602,7 @@ impl Pipeline {
             image_descriptors,
             sampler_descriptors,
             samplers_by_key,
+            initial_layouts: barrier_gen.first_layouts(),
         }
     }
 
@@ -635,7 +655,17 @@ impl Pipeline {
             is_validation_layer_enabled,
             image_barriers,
             filter: blit.filter.to_vk(),
-            region: blit.to_vk(input.extent, output.extent),
+            /*
+             * The copy and the generated barriers have to name the same subresource: both read
+             * the level declared on the pass's input/output, and the rects are fractions of the
+             * extent of that level (`usage_extent`), not of the base level.
+             */
+            region: blit.to_vk(
+                input.usage_extent(),
+                output.usage_extent(),
+                input.level_usage,
+                output.level_usage,
+            ),
             is_final: output.is_default(),
             input,
             output: if output.is_default() {
